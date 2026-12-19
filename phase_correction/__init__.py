@@ -23,8 +23,8 @@ import logging
 import os
 import time
 
-from . import (accel, core, groups, linkguard, models, plots, profiles,
-               prompt, settings, speeds, tables)
+from . import (accel, core, groups, legacy_compat, linkguard, models, plots,
+               profiles, prompt, settings, speeds, tables)
 from .actuators import capabilities
 from .plain import plain
 from .webhook import safe_webhook
@@ -291,6 +291,8 @@ class PhaseCorrection:
                        ("homing:homing_move_begin", self._homing_move_begin),
                        ("homing:homing_move_end", self._homing_move_end),
                        ("homing:home_rails_end", self._home_rails_end),
+                       ("inductance_coil:probe_start", self._homing_move_begin),
+                       ("inductance_coil:probe_end", self._homing_move_end),
                        ("gcode:command_error", self._homing_reset)):
             self.printer.register_event_handler(ev, cb)
         for ev in ("klippy:shutdown", "klippy:disconnect"):
@@ -492,11 +494,13 @@ class PhaseCorrection:
         src = lambda k: "printer.cfg" \
             if self.settings_sources.get(k) == "printer.cfg" else "panel"
         rt = self.printer.lookup_object("resonance_tester", None)
+        rt_names = [(a, legacy_compat.unwrap_accel_chip(self.printer, c))
+                    for a, c in (getattr(rt, "accel_chip_names", []) or [])]
         return accel.pick(name, axis, list(first) + [
             (self.motor_accel_chips.get(name), "accel_chip_%s (%s)"
              % (name, src("motor_accel_chips"))),
             (self.accel_chip, "accel_chip (%s)" % src("accel_chip"))],
-            list(getattr(rt, "accel_chip_names", []) or []),
+            rt_names,
             self._accel_chips)
 
     def accel_status(self):
@@ -535,27 +539,32 @@ class PhaseCorrection:
                for s in self.toolhead.get_kinematics().get_steppers()}
         # firmware compatibility first, before any stepper is wrapped
         ffi, flib, plib = core.get_ffi()
-        for fn in ("syncemitter_get_stepper_kinematics",
-                   "syncemitter_set_stepper_kinematics",
-                   "syncemitter_get_stepcompress", "stepcompress_fill"):
-            if not hasattr(flib, fn):
+        self.legacy_mode = legacy_compat.is_legacy_firmware(self.printer, flib)
+        if self.legacy_mode:
+            logging.info("phase_correction: using legacy Klipper host hook "
+                         "(no motion_queuing; %s)", self._fw_version())
+        else:
+            for fn in ("syncemitter_get_stepper_kinematics",
+                       "syncemitter_set_stepper_kinematics",
+                       "syncemitter_get_stepcompress", "stepcompress_fill"):
+                if not hasattr(flib, fn):
+                    raise self.printer.config_error(
+                        "phase_correction: this Klipper/Kalico is too old (%s; "
+                        "no %s). Needs Klipper v0.14+ (master since v0.13.0-283) "
+                        "or Kalico v2026.11+ (main, or bleeding-edge-v2 updated "
+                        "since October 2026): update "
+                        "it in the update manager (it restarts Klipper; after a "
+                        "git pull: sudo systemctl restart klipper). See "
+                        "docs/troubleshooting.md." % (self._fw_version(), fn))
+            if self.printer.lookup_object("motion_queuing", None) is None:
                 raise self.printer.config_error(
-                    "phase_correction: this Klipper/Kalico is too old (%s; "
-                    "no %s). Needs Klipper v0.14+ (master since v0.13.0-283) "
-                    "or Kalico v2026.11+ (main, or bleeding-edge-v2 updated "
-                    "since October 2026): update "
-                    "it in the update manager (it restarts Klipper; after a "
-                    "git pull: sudo systemctl restart klipper). See "
-                    "docs/troubleshooting.md." % (self._fw_version(), fn))
-        if self.printer.lookup_object("motion_queuing", None) is None:
-            raise self.printer.config_error(
-                "phase_correction: unsupported firmware (no motion_queuing)")
+                    "phase_correction: unsupported firmware (no motion_queuing)")
         self.step_history = core.history_convention(flib)
         for n in self.names:
             if n not in kin:
                 raise self.printer.config_error(
                     "phase_correction: unknown stepper %s" % n)
-            if not hasattr(kin[n], "_syncemitter"):
+            if not self.legacy_mode and not hasattr(kin[n], "_syncemitter"):
                 raise self.printer.config_error(
                     "phase_correction: unsupported firmware (stepper %s has "
                     "no step generator hook; %s) - needs Kalico v2026.11+ "
@@ -592,7 +601,11 @@ class PhaseCorrection:
                 raise self.printer.config_error(
                     "phase_correction: %s: speed_full (%.2f) must be above "
                     "speed_min (%.2f)" % (n, vfull, vmin))
-        self.mq = self.printer.lookup_object("motion_queuing")
+        if self.legacy_mode:
+            self.mq = legacy_compat.LegacyMotionQueuingShim(
+                self.toolhead, plib, lambda: self.steppers)
+        else:
+            self.mq = self.printer.lookup_object("motion_queuing")
         self.mq.register_flush_callback(self._reconcile, can_add_trapq=True)
         # SET_INPUT_SHAPER recomputes scan windows from the syncemitter sk
         orig_check = self.mq.check_step_generation_scan_windows
@@ -815,11 +828,11 @@ class PhaseCorrection:
         self._flush_before_mute()
         self.homing_rails = True
 
-    def _homing_move_begin(self, hmove):
+    def _homing_move_begin(self, *args):
         self._flush_before_mute()
         self.homing_moves += 1
 
-    def _homing_move_end(self, hmove):
+    def _homing_move_end(self, *args):
         self.homing_moves = max(0, self.homing_moves - 1)
 
     def _home_rails_end(self, *args):

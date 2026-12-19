@@ -5,7 +5,7 @@
 import logging
 import math
 
-from . import core, mslut
+from . import core, legacy_compat, mslut
 from .actuators import has_field
 
 MAXH = 8                 # harmonic slots (C side: PS_MAXH)
@@ -128,6 +128,8 @@ TMC_FREQ = {"tmc2240": 12.5e6, "tmc2130": 13.2e6}
 class CorrectedStepper:
     """Per-stepper wrapper state."""
 
+    legacy = None
+
     def __init__(self, pc, name, stepper, tmc):
         self.pc = pc
         self.name = name
@@ -138,7 +140,13 @@ class CorrectedStepper:
         if raw == ffi.NULL:
             raise pc.printer.config_error("phase_correction: out of memory")
         self.wrapper = ffi.gc(raw, plib.phase_sk_free)
-        self.se = stepper._syncemitter
+        if hasattr(stepper, "_syncemitter"):
+            self.se = stepper._syncemitter
+            self.legacy = None
+        else:
+            self.se = None
+            self.legacy = legacy_compat.LegacyStepperBridge(
+                stepper, pc.toolhead)
         self.inner_ref = None
         self.attached = False
         self.debug_ref = None   # (mcu_pos, mscnt) for batch tests
@@ -384,6 +392,7 @@ class CorrectedStepper:
     # the step queue then encodes that format - another tag here makes the
     # MCU shut down with "Invalid command"
     STEP_CMD = "queue_step oid=%c interval=%u count=%hu add=%hi"
+    STEP_CMD_LINE = "queue_step oid=%c interval=%u count=%hu add=%hi line=%u"
     STEP_CMD_HP = ("queue_step_hp oid=%c interval=%u count=%hu "
                    "add=%hi add2=%hi shift=%hi")
 
@@ -392,15 +401,48 @@ class CorrectedStepper:
             return self.STEP_CMD_HP
         return self.STEP_CMD
 
+    def _lookup_step_tag(self, mcu):
+        cmd = self.step_command()
+        try:
+            return mcu.lookup_command(cmd).get_command_tag()
+        except Exception:
+            if cmd == self.STEP_CMD:
+                return mcu.lookup_command(self.STEP_CMD_LINE).get_command_tag()
+            raise
+
+    def _get_active_sk(self):
+        if self.legacy is not None:
+            return self.legacy.get_sk()
+        return self.flib.syncemitter_get_stepper_kinematics(self.se)
+
+    def _set_active_sk(self, sk):
+        if self.legacy is not None:
+            self.legacy.set_sk(sk)
+        else:
+            self.flib.syncemitter_set_stepper_kinematics(self.se, sk)
+
+    def _get_stepcompress(self):
+        if self.legacy is not None:
+            return self.legacy.get_stepcompress()
+        return self.flib.syncemitter_get_stepcompress(self.se)
+
+    def _sk_trapq(self, sk):
+        if hasattr(self.flib, "itersolve_get_trapq"):
+            return self.flib.itersolve_get_trapq(sk)
+        return legacy_compat.peek_sk(self.ffi, self.plib, sk)[0]
+
     def set_max_error(self, seconds):
         mcu = self.stepper.get_mcu()
-        step_tag = mcu.lookup_command(self.step_command()).get_command_tag()
+        step_tag = self._lookup_step_tag(mcu)
         dir_tag = mcu.lookup_command(
             "set_next_step_dir oid=%c dir=%c").get_command_tag()
-        sc = self.flib.syncemitter_get_stepcompress(self.se)
-        self.flib.stepcompress_fill(sc, self.stepper.get_oid(),
-                               mcu.seconds_to_clock(seconds), step_tag,
-                               dir_tag)
+        sc = self._get_stepcompress()
+        ticks = mcu.seconds_to_clock(seconds)
+        if self.legacy is not None:
+            self.flib.stepcompress_fill(sc, ticks, step_tag, dir_tag)
+        else:
+            self.flib.stepcompress_fill(sc, self.stepper.get_oid(),
+                                        ticks, step_tag, dir_tag)
 
     # tables ----------------------------------------------------------------
     def ramp_gain(self, tables, gain, k):
@@ -456,7 +498,7 @@ class CorrectedStepper:
             st = self.pc.steppers.get(m)
             if st is None or st.reference() is None:
                 return False
-        tq = self.flib.itersolve_get_trapq(cur)
+        tq = self._sk_trapq(cur)
         return tq == self.pc.toolhead.get_trapq()
 
     def jump(self):
@@ -482,7 +524,7 @@ class CorrectedStepper:
         """No longer wanted.  True: the motor is moving with a shift, which
         goes down a little with every step generation (same angle reference
         as before); False: detach now."""
-        if self.flib.itersolve_get_trapq(self.inner_ref) \
+        if self._sk_trapq(self.inner_ref) \
                 != self.pc.toolhead.get_trapq() \
                 or (self.fading and not self.pushed_gain) or not self.jump():
             return False
@@ -506,7 +548,7 @@ class CorrectedStepper:
         parameters.  Returns True if the step generation scan windows
         changed (the caller rescans them)."""
         rescan = False
-        cur = self.flib.syncemitter_get_stepper_kinematics(self.se)
+        cur = self._get_active_sk()
         if self.attached:
             if cur != self.wrapper:
                 # evicted by stepper.set_stepper_kinematics()
@@ -523,8 +565,7 @@ class CorrectedStepper:
                 if self.fade_out():
                     return bool(changed)
                 self.plib.phase_sk_detach(self.wrapper)
-                self.flib.syncemitter_set_stepper_kinematics(self.se,
-                                                        self.inner_ref)
+                self._set_active_sk(self.inner_ref)
                 self._detached()
                 return True
             elif self.ref_changed() or self.fading:
@@ -559,7 +600,7 @@ class CorrectedStepper:
                 self.pc.fatal("stepper_kinematics layout mismatch - the "
                               "plugin does not match this firmware")
                 return rescan
-            self.flib.syncemitter_set_stepper_kinematics(self.se, self.wrapper)
+            self._set_active_sk(self.wrapper)
             self.attached = True
             self.settling = True        # no shift before: nothing to ramp
             self.pushed = None
@@ -612,23 +653,37 @@ class CorrectedStepper:
         tq = ffi.new("struct trapq **")
         pos, pre, post = (ffi.new("double *") for _ in range(3))
         self.plib.phase_sk_peek(inner, tq, pos, pre, post)
-        return (tq[0] == flib.itersolve_get_trapq(inner)
+        if hasattr(flib, "itersolve_get_trapq"):
+            return (tq[0] == flib.itersolve_get_trapq(inner)
+                    and pos[0] == flib.itersolve_get_commanded_pos(inner)
+                    and pre[0] == flib.itersolve_get_gen_steps_pre_active(inner)
+                    and post[0] == flib.itersolve_get_gen_steps_post_active(inner))
+        return (tq[0] == self.stepper.get_trapq()
                 and pos[0] == flib.itersolve_get_commanded_pos(inner)
-                and pre[0] == flib.itersolve_get_gen_steps_pre_active(inner)
-                and post[0] == flib.itersolve_get_gen_steps_post_active(inner))
+                and pre[0] >= 0.0 and post[0] >= 0.0)
 
     def layout_ok(self, inner):
         """Check the wrapper's view of struct stepper_kinematics against the
         firmware's own accessors (guards against ABI drift)."""
         w, flib = self.wrapper, self.flib
-        return (flib.itersolve_get_trapq(w) == flib.itersolve_get_trapq(inner)
+        if hasattr(flib, "itersolve_get_trapq"):
+            return (flib.itersolve_get_trapq(w) == flib.itersolve_get_trapq(inner)
+                    and flib.itersolve_get_commanded_pos(w)
+                    == flib.itersolve_get_commanded_pos(inner)
+                    and flib.itersolve_get_gen_steps_pre_active(w)
+                    == flib.itersolve_get_gen_steps_pre_active(inner)
+                    and abs(flib.itersolve_get_gen_steps_post_active(w)
+                            - flib.itersolve_get_gen_steps_post_active(inner)
+                            - self.plib.phase_sk_lookback()) < 1e-9)
+        tq_w, pos_w, pre_w, post_w = legacy_compat.peek_sk(
+            self.ffi, self.plib, w)
+        tq_i, pos_i, pre_i, post_i = legacy_compat.peek_sk(
+            self.ffi, self.plib, inner)
+        return (tq_w == tq_i == self.stepper.get_trapq()
                 and flib.itersolve_get_commanded_pos(w)
-                == flib.itersolve_get_commanded_pos(inner)
-                and flib.itersolve_get_gen_steps_pre_active(w)
-                == flib.itersolve_get_gen_steps_pre_active(inner)
-                and abs(flib.itersolve_get_gen_steps_post_active(w)
-                        - flib.itersolve_get_gen_steps_post_active(inner)
-                        - self.plib.phase_sk_lookback()) < 1e-9)
+                == flib.itersolve_get_commanded_pos(inner) == pos_w == pos_i
+                and pre_w == pre_i
+                and abs(post_w - post_i - self.plib.phase_sk_lookback()) < 1e-9)
 
     def presync_only(self):
         if self.attached:

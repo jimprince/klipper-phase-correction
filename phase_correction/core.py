@@ -103,11 +103,20 @@ def get_ffi():
         return _cache
     ffi_main, ffi_lib = chelper.get_ffi()
     incdir = _chelper_dir()
-    defs = _defines(incdir)
-    fp = _fingerprint(incdir, defs)
-    lib = _lib_path(fp)
-    if not os.path.exists(lib):
-        lib = _build(incdir, defs, fp)
+    prebuilt = os.path.join(HERE, "phase_sk-prebuilt.so")
+    if all(os.path.exists(os.path.join(incdir, n)) for n in HEADERS):
+        defs = _defines(incdir)
+        fp = _fingerprint(incdir, defs)
+        lib = _lib_path(fp)
+        if not os.path.exists(lib):
+            lib = _build(incdir, defs, fp)
+        _remove_stale(lib)
+    elif os.path.exists(prebuilt):
+        lib = prebuilt
+    else:
+        raise RuntimeError(
+            "phase_correction: chelper headers missing in %s and no %s found"
+            % (incdir, prebuilt))
     try:
         ffi_main.cdef(DEFS)
     except Exception:
@@ -115,7 +124,6 @@ def get_ffi():
         # process (chelper's FFI instance lives on)
         ffi_main.cdef(DEFS, override=True)
     _cache = (ffi_main, ffi_lib, ffi_main.dlopen(lib))
-    _remove_stale(lib)
     return _cache
 
 

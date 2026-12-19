@@ -16,7 +16,7 @@ import time
 
 import numpy as np
 
-from . import accel, groups, idex
+from . import accel, groups, idex, legacy_compat
 from .actuators import has_field
 from .plots import plot
 from .raw import RawStore
@@ -964,7 +964,8 @@ class Runner:
 
     def begin(self):
         self.travel_accel = min(5000.0, self.machine_accel)
-        self.toolhead.set_max_velocities(None, self.travel_accel, None, 0.0)
+        legacy_compat.set_max_velocities(
+            self.toolhead, None, self.travel_accel, None, 0.0)
         self.toolhead.manual_move([None, None, self.z], 10.0)
         if self.idex is None:
             self.toolhead.manual_move([float(self.center[0]),
@@ -1002,8 +1003,9 @@ class Runner:
                     self.idex.restore(move=True, speed=self.travel_speed)
                 self.toolhead.wait_moves()
         finally:
-            self.toolhead.set_max_velocities(None, self.orig_limits[0], None,
-                                             self.orig_limits[1])
+            legacy_compat.set_max_velocities(
+                self.toolhead, None, self.orig_limits[0], None,
+                self.orig_limits[1])
 
     @staticmethod
     def cleanup(steps, raising):
@@ -1079,12 +1081,14 @@ class Runner:
         try:
             try:
                 th.dwell(SETTLE_PRE)
-                th.set_max_velocities(None, m.accel * un, None, None)
+                legacy_compat.set_max_velocities(
+                    th, None, m.accel * un, None, None)
                 th.manual_move([float(s1[0]), float(s1[1]), None], v * un)
                 th.dwell(SETTLE_POST)
             finally:
                 client.finish_measurements()
-                th.set_max_velocities(None, self.travel_accel, None, None)
+                legacy_compat.set_max_velocities(
+                    th, None, self.travel_accel, None, None)
             th.wait_moves()
         finally:
             stop_cs()
