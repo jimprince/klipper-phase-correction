@@ -424,10 +424,11 @@ class CorrectedStepper:
     def _lookup_step_tag(self, mcu):
         cmd = self.step_command()
         try:
-            return mcu.lookup_command(cmd).get_command_tag()
+            return legacy_compat.lookup_command_tag(mcu, cmd)
         except Exception:
             if cmd == self.STEP_CMD:
-                return mcu.lookup_command(self.STEP_CMD_LINE).get_command_tag()
+                return legacy_compat.lookup_command_tag(
+                    mcu, self.STEP_CMD_LINE)
             raise
 
     def _get_active_sk(self):
@@ -454,8 +455,8 @@ class CorrectedStepper:
     def set_max_error(self, seconds):
         mcu = self.stepper.get_mcu()
         step_tag = self._lookup_step_tag(mcu)
-        dir_tag = mcu.lookup_command(
-            "set_next_step_dir oid=%c dir=%c").get_command_tag()
+        dir_tag = legacy_compat.lookup_command_tag(
+            mcu, "set_next_step_dir oid=%c dir=%c")
         sc = self._get_stepcompress()
         ticks = mcu.seconds_to_clock(seconds)
         if self.legacy is not None:

@@ -9,6 +9,7 @@ import hashlib
 import logging
 import os
 import re
+import shutil
 import subprocess
 
 try:
@@ -109,7 +110,10 @@ def get_ffi():
         fp = _fingerprint(incdir, defs)
         lib = _lib_path(fp)
         if not os.path.exists(lib):
-            lib = _build(incdir, defs, fp)
+            if shutil.which("gcc") is None and os.path.exists(prebuilt):
+                lib = prebuilt
+            else:
+                lib = _build(incdir, defs, fp)
         _remove_stale(lib)
     elif os.path.exists(prebuilt):
         lib = prebuilt

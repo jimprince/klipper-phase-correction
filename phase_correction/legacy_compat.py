@@ -36,23 +36,45 @@ def peek_sk(ffi, plib, sk):
 
 
 def set_max_velocities(toolhead, max_velocity, max_accel,
-                       max_accel_to_decel, square_corner_velocity):
-    """Compatibility wrapper for ToolHead.set_max_velocities (added after
-    Klipper 0.12)."""
+                       square_corner_velocity, min_cruise_ratio):
+    """Compatibility wrapper for ToolHead.set_max_velocities(max_velocity,
+    max_accel, square_corner_velocity, min_cruise_ratio) added after
+    Klipper 0.12."""
     if hasattr(toolhead, "set_max_velocities"):
         return toolhead.set_max_velocities(
-            max_velocity, max_accel, max_accel_to_decel,
-            square_corner_velocity)
+            max_velocity, max_accel, square_corner_velocity,
+            min_cruise_ratio)
     if max_velocity is not None:
         toolhead.max_velocity = max_velocity
     if max_accel is not None:
         toolhead.max_accel = max_accel
     if square_corner_velocity is not None:
         toolhead.square_corner_velocity = square_corner_velocity
+    if min_cruise_ratio is not None:
+        if hasattr(toolhead, "requested_accel_to_decel"):
+            # Pre-min_cruise_ratio Klipper (e.g. Creality 09faed31):
+            # orig_limits[1] is saved max_accel_to_decel (> 1 mm/s^2), whereas
+            # calibration passes min_cruise_ratio in [0, 1].
+            if min_cruise_ratio > 1.0:
+                toolhead.requested_accel_to_decel = min_cruise_ratio
+            else:
+                toolhead.requested_accel_to_decel = (
+                    toolhead.max_accel * (1.0 - min_cruise_ratio))
+        elif hasattr(toolhead, "min_cruise_ratio"):
+            toolhead.min_cruise_ratio = min_cruise_ratio
     toolhead._calc_junction_deviation()
     return (toolhead.max_velocity, toolhead.max_accel,
-            getattr(toolhead, "min_cruise_ratio", None),
-            toolhead.square_corner_velocity)
+            toolhead.square_corner_velocity,
+            getattr(toolhead, "min_cruise_ratio",
+                    getattr(toolhead, "requested_accel_to_decel", None)))
+
+
+def lookup_command_tag(mcu, msgformat):
+    """Return the wire command tag across Klipper v0.11 (lookup_command_tag)
+    and v0.12+ (lookup_command().get_command_tag())."""
+    if hasattr(mcu, "lookup_command_tag"):
+        return mcu.lookup_command_tag(msgformat)
+    return mcu.lookup_command(msgformat).get_command_tag()
 
 
 def unwrap_accel_chip(printer, chip_name):
@@ -76,6 +98,10 @@ class LegacyStepperBridge:
     def __init__(self, stepper, toolhead):
         self.stepper = stepper
         self._sk_override = None
+        if not hasattr(stepper, "get_stepper_kinematics"):
+            # Klipper v0.11 (e.g. Creality 09faed31) keeps _stepper_kinematics
+            # without a getter method.
+            stepper.get_stepper_kinematics = lambda: stepper._stepper_kinematics
         stepper_mod = sys.modules.get(type(stepper).__module__)
         stepper_err = getattr(stepper_mod, "error", RuntimeError)
 
@@ -144,19 +170,41 @@ class LegacyMotionQueuingShim:
         self._flush_cbs = []
         self._in_advance = False
 
-        orig_advance = toolhead._advance_flush_time
+        if hasattr(toolhead, "_advance_flush_time"):
+            orig_advance = toolhead._advance_flush_time
 
-        def wrapped_advance(flush_time):
-            if not self._in_advance:
-                self._in_advance = True
-                try:
-                    for cb in self._flush_cbs:
-                        cb(flush_time, flush_time)
-                finally:
-                    self._in_advance = False
-            return orig_advance(flush_time)
+            def wrapped_advance(flush_time):
+                if not self._in_advance:
+                    self._in_advance = True
+                    try:
+                        for cb in self._flush_cbs:
+                            cb(flush_time, flush_time)
+                    finally:
+                        self._in_advance = False
+                return orig_advance(flush_time)
 
-        toolhead._advance_flush_time = wrapped_advance
+            toolhead._advance_flush_time = wrapped_advance
+        elif hasattr(toolhead, "_update_move_time"):
+            # Pre-0.11.0-169 Klipper (e.g. Creality K1 / Ender 3 V3 KE 09faed31)
+            orig_update = toolhead._update_move_time
+
+            def wrapped_update(next_print_time):
+                if not self._in_advance:
+                    self._in_advance = True
+                    try:
+                        ft = max(toolhead.last_kin_flush_time,
+                                 next_print_time - toolhead.kin_flush_delay)
+                        for cb in self._flush_cbs:
+                            cb(ft, ft)
+                    finally:
+                        self._in_advance = False
+                return orig_update(next_print_time)
+
+            toolhead._update_move_time = wrapped_update
+        else:
+            raise RuntimeError(
+                "phase_correction: ToolHead lacks both _advance_flush_time "
+                "and _update_move_time")
 
         orig_note = toolhead.note_step_generation_scan_time
 

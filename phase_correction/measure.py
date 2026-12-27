@@ -599,7 +599,10 @@ class Runner:
             raise self.gcmd.error("home all axes first (G28)")
         self.pc.check_not_printing(self.gcmd, allow=self.PRINT_OK)
         # the machine's own limits: never exceed them, restore them after
-        self.orig_limits = (st["max_accel"], st["minimum_cruise_ratio"])
+        self.orig_limits = (
+            st["max_accel"],
+            st.get("minimum_cruise_ratio", st.get("max_accel_to_decel")),
+        )
         self.machine_accel = float(st["max_accel"])
         self.machine_velocity = float(st["max_velocity"])
         self.pc.idle()
